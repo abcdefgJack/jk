@@ -603,8 +603,9 @@ function Read-JkHttpRequest([IO.Stream]$Stream) {
             $text = [Text.Encoding]::ASCII.GetString($data.ToArray())
             $headEnd = $text.IndexOf("`r`n`r`n")
             if ($headEnd -ge 0) {
+                # a length past what any problem needs (or past Int32) is no request to wait for
                 $m = [regex]::Match($text.Substring(0, $headEnd), '(?im)^Content-Length:\s*(\d+)')
-                if ($m.Success) { $length = [int]$m.Groups[1].Value }
+                if ($m.Success -and -not ([int]::TryParse($m.Groups[1].Value, [ref]$length) -and $length -le 16MB)) { return $null }
             }
         }
         if ($headEnd -ge 0 -and $data.Count -ge $headEnd + 4 + $length) { break }
@@ -621,6 +622,9 @@ function Read-JkHttpRequest([IO.Stream]$Stream) {
 function ConvertFrom-JkCompanion($Json) {
     $p = $Json
     if ($p -is [string]) { $p = $p | ConvertFrom-Json }
+    # the extension always sends its tests (a list, empty for some judges) and a name or a link
+    if ($p -isnot [pscustomobject] -or -not $p.PSObject.Properties['tests'] -or -not ($p.tests -is [array] -or $null -eq $p.tests) -or
+        -not ([string]$p.name -or [string]$p.url)) { return $null }
     $name = $null
     $link = Get-JkJudgeLink ([string]$p.url)
     if ($link) { $name = $link.Name }
@@ -632,10 +636,12 @@ function ConvertFrom-JkCompanion($Json) {
     $lang = ''
     if ($p.input -and [string]$p.input.type -eq 'file' -and [string]$p.input.fileName -match '^([A-Za-z0-9_]+)\.in$') { $lang = 'usaco'; $name = $Matches[1] }
     $tests = @(foreach ($t in @($p.tests)) { [pscustomobject]@{ In = ConvertFrom-JkPreHtml ([Net.WebUtility]::HtmlEncode([string]$t.input)); Out = ConvertFrom-JkPreHtml ([Net.WebUtility]::HtmlEncode([string]$t.output)) } })
-    $size = 1; if ($p.batch -and [int]$p.batch.size -gt 0) { $size = [int]$p.batch.size }
+    # numbers read with a guard: a contest of more than 50 problems, or a limit that is not a number, is none
+    $num = { param($v, [int]$Max) $n = 0.0; if (($v -is [string] -or $v -is [ValueType]) -and $v -isnot [bool] -and [double]::TryParse([string]$v, [Globalization.NumberStyles]::Float, $script:Inv, [ref]$n) -and $n -ge 1 -and $n -le $Max) { [int][Math]::Round($n) } else { 0 } }
+    $size = 1; if ($p.batch) { $b = & $num (Get-JkProp $p.batch 'size' $null) 50; if ($b) { $size = $b } }
     [pscustomobject]@{
         Name = $name; Lang = $lang; Tests = $tests; Title = [string]$p.name; Group = [string]$p.group; BatchSize = $size; Interactive = [bool]$p.interactive
-        Url = [string]$p.url; TimeMs = [int]$p.timeLimit; MemoryMb = [int]$p.memoryLimit
+        Url = [string]$p.url; TimeMs = (& $num $p.timeLimit 600000); MemoryMb = (& $num $p.memoryLimit 1048576)
     }
 }
 
@@ -687,15 +693,22 @@ function Invoke-JkCpListen {
         while ($made.Count -lt $want -and (Get-Date) -lt $deadline) {
             if (-not $listener.Pending()) { Start-Sleep -Milliseconds 100; continue }
             $client = $listener.AcceptTcpClient()
+            # a sender that stalls past the read timeout, or hangs up, is one request lost, not the
+            # listening: that ended jk cp listen before the extension's problems came
+            $req = $null
             try {
                 $stream = $client.GetStream()
                 $stream.ReadTimeout = 5000
                 $req = Read-JkHttpRequest $stream
                 $ok = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
                 $stream.Write($ok, 0, $ok.Length)
-            } finally { $client.Close() }
+            } catch { } finally { $client.Close() }
             if (-not $req -or $req.Method -ne 'POST' -or -not $req.Body.Trim()) { continue }
-            $prob = ConvertFrom-JkCompanion $req.Body
+            # anything on this machine can post here: what is not a problem from the extension is
+            # passed over (it stopped the listening, and {} made a folder named "problem")
+            $prob = $null
+            try { $prob = ConvertFrom-JkCompanion $req.Body } catch { }
+            if (-not $prob) { Say (Paint 'gray' '  passed over a request that was not a problem from Competitive Companion'); continue }
             $want = [Math]::Max($want, $prob.BatchSize)
             # a contest arrives one problem at a time: each beside the others, the editor once at the end
             $here = (Get-Location).ProviderPath

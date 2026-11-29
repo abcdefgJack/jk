@@ -321,10 +321,11 @@ function Undo-JkTidy {
     $moves = @($logData.moves)
     [array]::Reverse($moves)
     $back = 0; $miss = 0
+    $moves = @($moves | Where-Object { [string](Get-JkProp $_ 'to' '') -and [string](Get-JkProp $_ 'from' '') })
+    $stuck = 0
     foreach ($m in $moves) {
-        if ((Test-Path -LiteralPath $m.to) -and -not (Test-Path -LiteralPath $m.from)) {
-            Move-Item -LiteralPath $m.to -Destination $m.from
-            $back++
+        if ((Test-Path -LiteralPath ([string]$m.to)) -and -not (Test-Path -LiteralPath ([string]$m.from))) {
+            try { Move-Item -LiteralPath ([string]$m.to) -Destination ([string]$m.from) -ErrorAction Stop; $back++ } catch { $stuck++ }
         } else { $miss++ }
     }
     # remove category folders that the batch created and left empty: only jk's own folders directly
@@ -333,6 +334,12 @@ function Undo-JkTidy {
     foreach ($d in ($moves | ForEach-Object { Split-Path $_.to -Parent } | Select-Object -Unique)) {
         if ($root -and (Split-Path $d -Parent) -ne $root) { continue }
         if ((Test-Path -LiteralPath $d) -and -not (Get-ChildItem -LiteralPath $d -Force | Select-Object -First 1)) { Remove-Item -LiteralPath $d }
+    }
+    # one in use stays where tidy put it, and the batch stays the one to undo: jk tidy undo again
+    # once it is closed puts back the rest
+    if ($stuck) {
+        Say ((Paint 'yellow' "  restored $back items; $stuck could not move (open in another program?)") + (Paint 'gray' '  close them and run jk tidy undo again'))
+        return
     }
     Move-Item -LiteralPath $last.FullName -Destination (Get-JkUniquePath $dir ($last.Name + '.undone'))
     Say ((Paint 'green' "  restored $back items $($script:G.check)") + $(if ($miss) { Paint 'yellow' "  ($miss had moved or been renamed since and were left alone)" } else { '' }))

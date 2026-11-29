@@ -129,35 +129,75 @@ function Get-JkWeatherUrl($Place) {
     '&daily=sunrise,sunset&timeformat=unixtime&timezone=auto&past_days=1&forecast_days=6'
 }
 
+# Item $I of a forecast list, or $null: the list may be short, missing, or not a list at all.
+function Get-JkWeatherValue($List, [int]$I) {
+    if ($List -isnot [array] -or $I -ge $List.Count) { return $null }
+    $List[$I]
+}
+
+# A forecast value as a number between $Min and $Max, else $Default: null (no number from the
+# model), a word, or a value no weather has.
+function ConvertTo-JkWeatherNumber($Value, [double]$Min, [double]$Max, $Default = $null) {
+    $d = 0.0
+    if (($Value -is [string] -or $Value -is [ValueType]) -and $Value -isnot [bool] -and
+        [double]::TryParse([string]$Value, [Globalization.NumberStyles]::Float, $script:Inv, [ref]$d) -and $d -ge $Min -and $d -le $Max) { return $d }
+    $Default
+}
+
 # Hours on this machine's clock, which knows when the clocks change; a place in another zone reads
 # on its own clock instead, at its offset now (Offset set, and ConvertTo-JkWeatherClock moves a time
 # from here onto it).
 function ConvertFrom-JkWeatherJson([string]$Text, $Place, [datetime]$Fetched) {
     $r = ConvertFrom-Json $Text
+    if ($r -isnot [pscustomobject] -or $r.hourly -isnot [pscustomobject]) { throw 'the forecast came back without hours' }
     $h = $r.hourly
     $n = @($h.time).Count
     if (-not $n) { throw 'the forecast came back without hours' }
     $off = $null
-    if ($null -ne $r.utc_offset_seconds) {
-        $o = [TimeSpan]::FromSeconds([double]$r.utc_offset_seconds)
+    $os = ConvertTo-JkWeatherNumber (Get-JkProp $r 'utc_offset_seconds' $null) -64800 64800
+    if ($null -ne $os) {
+        $o = [TimeSpan]::FromSeconds($os)
         # against this machine's offset when it was fetched: one kept from before the clocks changed is still from here
         if ($o -ne [TimeZoneInfo]::Local.GetUtcOffset($Fetched.ToUniversalTime())) { $off = $o }
     }
     $loc = { param($u) [DateTimeOffset]::FromUnixTimeSeconds([long]$u).UtcDateTime.ToLocalTime() }
     if ($null -ne $off) { $loc = { param($u) [DateTimeOffset]::FromUnixTimeSeconds([long]$u).UtcDateTime.Add($off) } }
+    # Open-Meteo sends null for a value a model has no number for (the last hours, a chance of rain
+    # in the past day): read as 0, a missing temperature made the day's low 0 deg. An hour with no
+    # time or temperature is left out; any other missing value is none of it.
     $hours = New-Object 'System.Collections.Generic.List[object]'
+    $last = [long]::MinValue
     for ($i = 0; $i -lt $n; $i++) {
+        $u = ConvertTo-JkWeatherNumber (Get-JkWeatherValue $h.time $i) 0 4e9
+        $temp = ConvertTo-JkWeatherNumber (Get-JkWeatherValue $h.temperature_2m $i) -95 65
+        if ($null -eq $u -or $null -eq $temp -or [long]$u -le $last) { continue }
+        $last = [long]$u
+        $feels = ConvertTo-JkWeatherNumber (Get-JkWeatherValue $h.apparent_temperature $i) -110 80 $temp
         $hours.Add([pscustomobject]@{
-                At = & $loc $h.time[$i]; Temp = [double]$h.temperature_2m[$i]; Feels = [double]$h.apparent_temperature[$i]
-                Pop = [int]$h.precipitation_probability[$i]; Rain = [double]$h.precipitation[$i]; Snow = [double]$h.snowfall[$i]
-                Code = [int]$h.weather_code[$i]; Wind = [double]$h.wind_speed_10m[$i]; Gust = [double]$h.wind_gusts_10m[$i]
+                At = & $loc $u; Temp = $temp; Feels = $feels
+                Pop = [int](ConvertTo-JkWeatherNumber (Get-JkWeatherValue $h.precipitation_probability $i) 0 100 0)
+                Rain = ConvertTo-JkWeatherNumber (Get-JkWeatherValue $h.precipitation $i) 0 500 0
+                Snow = ConvertTo-JkWeatherNumber (Get-JkWeatherValue $h.snowfall $i) 0 500 0
+                Code = [int](ConvertTo-JkWeatherNumber (Get-JkWeatherValue $h.weather_code $i) 0 99 3)
+                Wind = ConvertTo-JkWeatherNumber (Get-JkWeatherValue $h.wind_speed_10m $i) 0 500 0
+                Gust = ConvertTo-JkWeatherNumber (Get-JkWeatherValue $h.wind_gusts_10m $i) 0 500 0
             })
     }
-    $sun = @(@(foreach ($k in 'sunrise', 'sunset') { foreach ($u in @($r.daily.$k)) { if ($u) { [pscustomobject]@{ Kind = $k; At = & $loc $u } } } }) | Sort-Object At)
+    if (-not $hours.Count) { throw 'the forecast came back without hours' }
+    $sun = @(@(foreach ($k in 'sunrise', 'sunset') {
+                foreach ($s in @(Get-JkProp $r.daily $k @())) { $u = ConvertTo-JkWeatherNumber $s 1 4e9; if ($null -ne $u) { [pscustomobject]@{ Kind = $k; At = & $loc $u } } }
+            }) | Sort-Object At)
     $cur = $null
-    if ($r.current -and $r.current.time) {
-        $c = $r.current
-        $cur = [pscustomobject]@{ At = & $loc $c.time; Temp = [double]$c.temperature_2m; Feels = [double]$c.apparent_temperature; Code = [int]$c.weather_code; Wind = [double]$c.wind_speed_10m }
+    $c = $r.current
+    if ($c -is [pscustomobject]) {
+        $u = ConvertTo-JkWeatherNumber (Get-JkProp $c 'time' $null) 1 4e9
+        $temp = ConvertTo-JkWeatherNumber (Get-JkProp $c 'temperature_2m' $null) -95 65
+        if ($null -ne $u -and $null -ne $temp) {
+            $cur = [pscustomobject]@{
+                At = & $loc $u; Temp = $temp; Feels = ConvertTo-JkWeatherNumber (Get-JkProp $c 'apparent_temperature' $null) -110 80 $temp
+                Code = [int](ConvertTo-JkWeatherNumber (Get-JkProp $c 'weather_code' $null) 0 99 3); Wind = ConvertTo-JkWeatherNumber (Get-JkProp $c 'wind_speed_10m' $null) 0 500 0
+            }
+        }
     }
     [pscustomobject]@{ Place = $Place; Fetched = $Fetched; Stale = $false; Current = $cur; Hours = $hours.ToArray(); Sun = $sun; Offset = $off }
 }

@@ -121,9 +121,12 @@ function Get-JkExamPapersLine($Data, $Exam, [string]$Key) {
 }
 
 function Format-JkPaperMark($Record) {
+    # a mark edited into a word, a list or an object is left off the line (it stopped jk exam papers)
     $m = Get-JkProp $Record 'mark' $null
-    if ($null -eq $m -or "$m" -eq '') { return '' }
-    "  $($script:G.dot)  $(Format-JkPct ([double]$m) 0)"
+    $v = 0.0
+    if (-not ($m -is [string] -or $m -is [ValueType]) -or $m -is [bool] -or
+        -not [double]::TryParse([string]$m, [Globalization.NumberStyles]::Float, $script:Inv, [ref]$v) -or $v -lt 0 -or $v -gt 100) { return '' }
+    "  $($script:G.dot)  $(Format-JkPct $v 0)"
 }
 
 function Show-JkExamPapers($Data, $Exam) {
@@ -147,7 +150,7 @@ function Show-JkExamPapers($Data, $Exam) {
     if (-not $p.Main.Count) { Say (Paint 'gray' "  no past $(Get-JkPaperKindWord $p.Kind 2) in the folder; the midterms cover the first part of the course") }
     foreach ($sec in $sections) {
         if (-not @($sec.Items).Count) { continue }
-        Say (' ' + (Paint 'bold white' ((Get-Culture).TextInfo.ToTitleCase($sec.Head))) + (Paint 'gray' ([string]$sec.Note)))
+        Say (' ' + (Paint 'bold white' ($script:Inv.TextInfo.ToTitleCase($sec.Head))) + (Paint 'gray' ([string]$sec.Note)))
         foreach ($g in @($sec.Items)) {
             $n++
             $mark = $(if ($g.Done) { Paint 'green' $script:G.check } else { Paint 'muted' $script:G.ring })
