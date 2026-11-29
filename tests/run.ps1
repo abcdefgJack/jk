@@ -3315,6 +3315,146 @@ Test 'jk net: Wi-Fi details in any language, and one verdict per kind of failure
     }
     $null = @(Get-JkNetLinks)   # the real adapters read without errors
 }
+Test 'a forecast with gaps, a failed speed test, a mark edited into a word, a year to find: none reads as something else' {
+    # Open-Meteo sends null for a value it has no number for: read as 0 it made the low 0 deg
+    $unix = { param([datetime]$t) (New-Object DateTimeOffset ($t.ToUniversalTime())).ToUnixTimeSeconds() }
+    $mk = {
+        param([scriptblock]$Edit)
+        $H = [ordered]@{ time = @(); temperature_2m = @(); apparent_temperature = @(); precipitation_probability = @(); precipitation = @(); snowfall = @(); weather_code = @(); wind_speed_10m = @(); wind_gusts_10m = @() }
+        for ($i = 0; $i -lt 48; $i++) {
+            $t = ([datetime]'2026-07-02T00:00:00').AddHours($i)
+            $H.time += (& $unix $t); $H.temperature_2m += (20 + $t.Hour / 2.0); $H.apparent_temperature += (20 + $t.Hour / 2.0); $H.precipitation_probability += 0
+            $H.precipitation += 0.0; $H.snowfall += 0.0; $H.weather_code += 1; $H.wind_speed_10m += 10; $H.wind_gusts_10m += 20
+        }
+        $f = [ordered]@{ current = [ordered]@{ time = (& $unix ([datetime]'2026-07-02T09:00')); temperature_2m = 30; apparent_temperature = 30; weather_code = 1; wind_speed_10m = 10 }; hourly = $H; daily = [ordered]@{ sunrise = @(); sunset = @() } }
+        & $Edit $f
+        ConvertTo-Json -Depth 5 -Compress $f
+    }
+    $read = { param([string]$Json) ConvertFrom-JkWeatherJson $Json $script:JkWeatherHome ([DateTime]::UtcNow) }
+    $now = [datetime]'2026-07-02T09:00'
+    $w = & $read (& $mk { param($f) $a = [object[]]$f.hourly.temperature_2m; $a[3] = $null; $a[30] = 'x'; $f.hourly.temperature_2m = $a })
+    $day = Get-JkWeatherDay $w $now.Date $now
+    Assert-Eq $day.Low 20 'an hour with no temperature is left out, not read as 0'
+    Assert-Eq @($w.Hours).Count 46 'the two hours without one'
+    $w = & $read (& $mk { param($f) $a = [object[]]$f.hourly.time; $a[5] = 'soon'; $f.hourly.time = $a; $f.hourly.weather_code = @(1, 2); $f.hourly.wind_gusts_10m = 'x'; $f.daily.sunset = @($null, 'x') })
+    Assert-Eq @($w.Hours).Count 47 'one time that does not read loses that hour, not the forecast'
+    Assert-Eq @($w.Hours)[10].Code 3 'a short list: the hours past its end are cloudy'
+    Assert-Eq @($w.Hours)[10].Gust 0 'no list at all: no gusts'
+    Assert-Eq @($w.Sun).Count 0 'no sunset that reads'
+    $w = & $read (& $mk { param($f) $f.current.temperature_2m = $null; $f.current.apparent_temperature = 'x' })
+    Assert-True ($null -eq $w.Current) 'a current reading with no temperature is none'
+    Assert-Eq (Get-JkWeatherLine $w $now).Now "25$($script:JkDeg) mostly clear" 'and the line reads the hour instead'
+    $w = & $read (& $mk { param($f) $f.current.apparent_temperature = $null })
+    Assert-Eq $w.Current.Feels 30 'no feels-like: the temperature'
+    foreach ($bad in @({ param($f) $f.hourly.temperature_2m = @(for ($i = 0; $i -lt 48; $i++) { $null }) }, { param($f) $f.hourly = 'x' })) {
+        $msg = ''; try { $null = & $read (& $mk $bad) } catch { $msg = $_.Exception.Message }
+        Assert-True ($msg -match 'without hours') "no hour with a temperature is no forecast: $msg"
+    }
+    $msg = ''; try { $null = & $read '[1,2]' } catch { $msg = $_.Exception.Message }
+    Assert-True ($msg -match 'without hours') "a list is no forecast: $msg"
+
+    # jk net speed: a download that failed was "Very slow"
+    $origL = ${function:Measure-JkLatency}; $origD = ${function:Measure-JkDownload}; $origU = ${function:Measure-JkUpload}
+    try {
+        function script:Measure-JkLatency { [pscustomobject]@{ Ms = 20; Colo = 'YYZ' } }
+        function script:Measure-JkDownload { throw 'reset by peer' }
+        function script:Measure-JkUpload { [pscustomobject]@{ Mbps = 20; Bytes = 1 } }
+        $out = @(& { Invoke-JkNetSpeed } 6>&1 | ForEach-Object { "$_" }) -join "`n"
+        Assert-True ($out -match 'download\s+failed' -and $out -match 'download test failed' -and $out -notmatch 'Very slow') "a failed download: $out"
+    } finally { ${function:script:Measure-JkLatency} = $origL; ${function:script:Measure-JkDownload} = $origD; ${function:script:Measure-JkUpload} = $origU }
+
+    # a past paper's mark edited into a word or an object stopped jk exam papers
+    foreach ($m in '"abc"', '"74,5"', '[]', '{"a":1}', '1e300', 'true', '-3') {
+        $r = ConvertFrom-Json ('{"path":"x","mark":' + $m + '}')
+        Assert-Eq (Format-JkPaperMark $r) '' "mark $m"
+    }
+    Assert-True ((Format-JkPaperMark ([pscustomobject]@{ mark = 74 })) -match '74%') 'a mark'
+    Assert-True ((Format-JkPaperMark ([pscustomobject]@{ mark = '74.5' })) -match '7[45]%') 'a mark kept as text'
+
+    # jk find -o 2026: a year, not result 2026 of the last search
+    $root = Join-Path $env:JK_HOME 'find-year'
+    New-Item -ItemType Directory -Force $root | Out-Null
+    [IO.File]::WriteAllText((Join-Path $root 'taxes-2026.txt'), 'x')
+    Write-JkText (Get-JkPath 'find.last') ("$root\a`n$root\b`n")
+    Assert-Eq (Split-Path (Invoke-JkFind 2026 -Print -Root $root) -Leaf) 'taxes-2026.txt' 'a number past any list is a word'
+    Write-JkText (Get-JkPath 'find.last') ("$root`n$root`n")
+    $msg = ''; try { $null = Invoke-JkFind 3 -Print -Root $root } catch { $msg = $_.Exception.Message }
+    Assert-True ($msg -match 'the last search listed 2 files') "a small one is still a result: $msg"
+    Assert-Eq (Open-JkFindHit ("$root\taxes-2026.txt" + "`tpage") 'print') "$root\taxes-2026.txt" 'a page that is not a number is no page'
+}
+Test 'a visit count below 0, a request that is no problem, a branch with a dot, a file in use at undo: each keeps the command going' {
+    # j co250 with the folder's visit count edited to -1 or -5: the log of 0 or less stopped the jump
+    $root = Join-Path $env:JK_HOME 'go-count'
+    $dir = Join-Path $root 'zqxw-count-folder'
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    foreach ($c in -1, -5) {
+        Write-JkText (Get-JkPath 'bookmarks.json') ('{"marks":[{"alias":"zqxw","path":"' + ($dir -replace '\\', '\\') + '"}],"visits":[{"path":"' + ($dir -replace '\\', '\\') + '","count":' + $c + ',"last":"2026-11-01T10:00:00"}]}')
+        $hit = $null; $msg = ''
+        try { $hit = Find-JkGo 'zqxw' } catch { $msg = $_.Exception.Message }
+        Assert-Eq "$($hit.Path)$msg" $dir "visit count $c"
+    }
+
+    # jk cp listen: a POST that is no problem is passed over, not a folder called "problem"
+    foreach ($b in '{}', '[1,2]', '"x"', '{"name":"A","tests":"x"}', '{"tests":[]}') {
+        $msg = ''; $r = 'unset'
+        try { $r = ConvertFrom-JkCompanion $b } catch { $msg = $_.Exception.Message }
+        Assert-True ($null -eq $r -and -not $msg) "not a problem: $b ($msg)"
+    }
+    $p = ConvertFrom-JkCompanion '{"name":"A. X","url":"","tests":[],"timeLimit":"lots","memoryLimit":1e300,"batch":{"size":99999999999}}'
+    Assert-Eq "$($p.TimeMs) $($p.MemoryMb) $($p.BatchSize)" '0 0 1' 'limits that are not numbers are none'
+    Assert-Eq (ConvertFrom-JkCompanion '{"name":"A. X","url":"","tests":[],"timeLimit":1500.0,"memoryLimit":256}').TimeMs 1500 'a limit with a fraction'
+    $raw = [Text.Encoding]::ASCII.GetBytes("POST / HTTP/1.1`r`nContent-Length: 99999999999`r`n`r`n{}")
+    $msg = ''; $req = 'unset'
+    try { $req = Read-JkHttpRequest (New-Object IO.MemoryStream (, [byte[]]$raw)) } catch { $msg = $_.Exception.Message }
+    Assert-True ($null -eq $req -and -not $msg) "a length past Int32 is no request: $msg"
+    # end to end: a stray post and a sender that hangs up come first, then the real problem
+    $root = Join-Path $env:JK_HOME 'cc-stray'
+    New-Item -ItemType Directory $root -Force | Out-Null
+    $savedRoot = Get-JkConfig 'cp.root'; Set-JkConfig 'cp.root' $root
+    $here = Get-Location
+    Set-Location $root
+    $probe = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, 0); $probe.Start(); $port = $probe.LocalEndpoint.Port; $probe.Stop()
+    $job = Start-Job -ArgumentList $port -ScriptBlock { param($p)
+        for ($try = 0; $try -lt 50; $try++) {
+            try { $null = Invoke-WebRequest -Uri "http://127.0.0.1:$p/" -Method Post -Body '{}' -ContentType 'text/plain' -UseBasicParsing; break } catch { Start-Sleep -Milliseconds 200 }
+        }
+        $c = New-Object Net.Sockets.TcpClient('127.0.0.1', $p); $s = $c.GetStream(); $h = [Text.Encoding]::ASCII.GetBytes("POST / HTTP/1.1`r`nContent-Length: 50`r`n`r`n{"); $s.Write($h, 0, $h.Length); $c.Close()
+        $null = Invoke-WebRequest -Uri "http://127.0.0.1:$p/" -Method Post -Body ([Text.Encoding]::UTF8.GetBytes('{"name":"A. X","url":"https://codeforces.com/contest/2001/problem/A","tests":[{"input":"1\n","output":"2\n"}],"input":{"type":"stdin"},"batch":{"id":"x","size":1}}')) -ContentType 'application/json' -UseBasicParsing
+    }
+    try {
+        $out = @(Invoke-JkCpListen -Port $port -Timeout 60 -NoOpen 6>&1 | ForEach-Object { "$_" }) -join "`n"
+        Assert-True (Test-Path -LiteralPath (Join-Path $root 'cf2001A\1.in')) "the problem after them arrives: $out"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'problem'))) 'no folder for the stray post'
+        Assert-True ($out -match 'passed over a request') "says so: $out"
+    } finally {
+        Receive-Job $job -Wait -ErrorAction SilentlyContinue | Out-Null; Remove-Job $job -Force
+        Set-JkConfig 'cp.root' $savedRoot; Set-Location $here
+    }
+
+    # jk repos: a branch with a dot in its name was cut at the dot and read as one with no upstream
+    $s = ConvertTo-JkRepoStatus -Path 'C:\x\r' -Lines @('## release/1.2...origin/release/1.2 [ahead 3]', ' M a.txt') -Last '2 days ago|msg' -Remote 'origin'
+    Assert-Eq "$($s.Branch) $($s.Upstream) $($s.Ahead)" 'release/1.2 True 3' 'a dotted branch'
+    $s = ConvertTo-JkRepoStatus -Path 'C:\x\r' -Lines @('## HEAD (no branch)') -Last '' -Remote ''
+    Assert-Eq "$($s.Branch) $($s.Upstream)" 'HEAD False' 'a detached head'
+    $s = ConvertTo-JkRepoStatus -Path 'C:\x\r' -Lines @('## main...origin/main [behind 2]') -Last '' -Remote 'origin'
+    Assert-Eq "$($s.Branch) $($s.Behind)" 'main 2' 'behind'
+
+    # jk tidy undo: a file open in another program stopped the rest, and the batch was spent
+    $t = Join-Path $env:JK_HOME 'undo-lock'
+    New-Item -ItemType Directory -Force (Join-Path $t 'Documents') | Out-Null
+    foreach ($n in 'a.pdf', 'b.pdf') { [IO.File]::WriteAllText((Join-Path $t "Documents\$n"), $n) }
+    $tidyDir = Get-JkPath 'tidy'
+    New-Item -ItemType Directory -Force $tidyDir | Out-Null
+    Get-ChildItem -LiteralPath $tidyDir -Filter '*.json' | Remove-Item -Force
+    $moves = @('a.pdf', 'b.pdf' | ForEach-Object { [pscustomobject]@{ from = (Join-Path $t $_); to = (Join-Path $t "Documents\$_") } }) + @([pscustomobject]@{ from = $null; to = 'x' })
+    Write-JkText (Join-Path $tidyDir '20261101-100000.json') (ConvertTo-Json -Depth 4 @{ root = $t; moves = $moves })
+    $lock = [IO.File]::Open((Join-Path $t 'Documents\a.pdf'), 'Open', 'Read', 'None')
+    try { $out = @(& { Undo-JkTidy } 6>&1 | ForEach-Object { "$_" }) -join "`n" } finally { $lock.Dispose() }
+    Assert-True ($out -match 'restored 1 items; 1 could not move' -and (Test-Path -LiteralPath (Join-Path $t 'b.pdf'))) "the rest goes back: $out"
+    Assert-True (Test-Path -LiteralPath (Join-Path $tidyDir '20261101-100000.json')) 'and the batch is still the one to undo'
+    $out = @(& { Undo-JkTidy } 6>&1 | ForEach-Object { "$_" }) -join "`n"
+    Assert-True ($out -match 'restored 1 items' -and (Test-Path -LiteralPath (Join-Path $t 'a.pdf')) -and -not (Test-Path -LiteralPath (Join-Path $tidyDir '20261101-100000.json'))) "once closed, the rest: $out"
+}
 Test 'jk net speed: the Cloudflare site from cf-ray, and what the numbers are good for' {
     Assert-Eq (Get-JkCfColo 'a53720f2dac3ab3c-YYZ') 'YYZ'
     Assert-Eq (Get-JkCfColo '') ''

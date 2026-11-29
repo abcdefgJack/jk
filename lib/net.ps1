@@ -202,7 +202,9 @@ function Invoke-JkNetSpeed {
     & $row 'download' $(if ($down) { '{0:N1} Mbps' -f $down.Mbps } else { 'failed' }) $(if ($down) { $down.Mbps / $max } else { $null })
     & $row 'upload' $(if ($up) { '{0:N1} Mbps' -f $up.Mbps } else { 'failed' }) $(if ($up) { $up.Mbps / $max } else { $null })
     Say ''
-    $v = Get-JkSpeedVerdict ([double]$down.Mbps) ([double]$up.Mbps) $lat.Ms
+    # a download that failed is no measure of the line: read as 0 Mbps it was called "very slow"
+    if ($down) { $v = Get-JkSpeedVerdict ([double]$down.Mbps) ([double]$up.Mbps) $lat.Ms }
+    else { $v = [pscustomobject]@{ Level = 'warn'; Text = 'The download test failed partway, so there is no speed to go by: run jk net speed again (jk net checks the connection)' } }
     Say ('  ' + (Paint (@{ ok = 'bold green'; warn = 'bold yellow'; bad = 'bold red' }[$v.Level]) $v.Text))
     if ($wifi -and $null -ne $wifi.Signal -and $wifi.Signal -lt 50 -and $v.Level -ne 'ok') { Say (Paint 'gray' "  the Wi-Fi signal is $($wifi.Signal)%: closer to the router (or its 5 GHz network) usually helps most") }
 }

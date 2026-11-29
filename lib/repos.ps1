@@ -87,7 +87,7 @@ function ConvertTo-JkRepoStatus {
     $head = ''
     if ($lines.Count) { $head = $lines[0] }
     $branch = '?'; $ahead = 0; $behind = 0; $upstream = $false
-    if ($head -match '^## (?:No commits yet on )?([^\.\s]+)(?:\.\.\.(\S+))?(?: \[(.+)\])?') {
+    if ($head -match '^## (?:No commits yet on )?(\S+?)(?:\.\.\.(\S+))?(?: \[(.+)\])?(?:$| )') {
         $branch = $Matches[1]
         if ($Matches[2]) { $upstream = $true }
         if ($Matches[3]) {

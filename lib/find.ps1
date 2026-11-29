@@ -129,7 +129,7 @@ function Open-JkFindHit([string]$Path, [string]$How) {
     # a jk grep result carries its PDF page after a tab
     $page = 0
     $tab = $Path.IndexOf("`t")
-    if ($tab -ge 0) { $page = [int]$Path.Substring($tab + 1); $Path = $Path.Substring(0, $tab) }
+    if ($tab -ge 0) { $null = [int]::TryParse($Path.Substring($tab + 1), [ref]$page); $Path = $Path.Substring(0, $tab) }
     if (-not (Test-Path -LiteralPath $Path)) { throw "that file is gone: $Path" }
     switch ($How) {
         'print' { return $Path }
@@ -160,8 +160,9 @@ function Invoke-JkFind {
         Show-JkHelp 'find'
         return
     }
-    # "jk find -o 2": result 2 of the last search
-    if ($how -and $words.Count -eq 1 -and $words[0] -match '^\d+$') {
+    # "jk find -o 2": result 2 of the last search. No list is longer than 200 (-All), so a bigger
+    # number is a word to look for ("jk find -o 2026", "jk find -o 350"), not a result
+    if ($how -and $words.Count -eq 1 -and $words[0] -match '^\d{1,3}$' -and [int]$words[0] -le 200) {
         $last = @(Get-JkFindLast)
         if ($last.Count) {
             $n = [int]$words[0]

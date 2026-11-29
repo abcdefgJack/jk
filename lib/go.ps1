@@ -10,7 +10,8 @@ function Get-JkGoData {
     foreach ($p in 'marks', 'visits') { if ($null -eq (Get-JkProp $d $p)) { Set-JkProp $d $p @() } }
     # a bookmark or visit with no path is no place to go: one without stopped jk go and j altogether
     foreach ($p in 'marks', 'visits') { $d.$p = @(@($d.$p) | Where-Object { $null -ne $_ -and (Get-JkProp $_ 'path') -is [string] -and (Get-JkProp $_ 'path') }) }
-    foreach ($v in @($d.visits)) { $n = 0; if (-not [int]::TryParse([string](Get-JkProp $v 'count' ''), [ref]$n)) { Set-JkProp $v 'count' 1 } }
+    # a count below 0 (a hand edit) made the jump's score the log of 0 or less, which stopped j for that folder
+    foreach ($v in @($d.visits)) { $n = 0; if (-not [int]::TryParse([string](Get-JkProp $v 'count' ''), [ref]$n) -or $n -lt 1) { Set-JkProp $v 'count' 1 } }
     $d
 }
 
