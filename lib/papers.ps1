@@ -97,14 +97,22 @@ function Get-JkExamPapers($Data, $Exam) {
     $byPath = @{}
     foreach ($r in @((Get-JkPaperData).done)) { $byPath[([string]$r.path).ToLowerInvariant()] = $r }
     $kind = Get-JkPaperKind ([string]$Exam.Title)
+    # practice sets after the past papers: numbers here are the ones the screen shows
     $main = @(Get-JkPaperGroups $files $kind $byPath)
+    $main = @(@($main | Where-Object { -not (Test-JkPaperIsPractice $_) }) + @($main | Where-Object { Test-JkPaperIsPractice $_ }))
     $also = @()
     if ($kind -eq 'final') { $also = @(Get-JkPaperGroups $files 'midterm' $byPath) }
     [pscustomobject]@{ Dir = $dir; Kind = $kind; Main = $main; Also = $also; All = @(@($main) + @($also)) }
 }
 
+# "CS350-final-practice-part1-disks-ssd.pdf": a set to practise on for the final, not a final that
+# was once sat. One with a term in its name ("F19-practice-final") counts as that term's paper.
+function Test-JkPaperIsPractice($Group) {
+    -not $Group.Term.Label -and $Group.Paper.Name -match '(?i)(?<![a-z])practi[cs]e(?![a-z])'
+}
+
 function Get-JkPaperKindWord([string]$Kind, [int]$Count) {
-    $w = $(switch ($Kind) { 'final' { 'final' } 'midterm' { 'midterm' } default { 'past exam' } })
+    $w = $(switch ($Kind) { 'practice' { 'practice set' } 'final' { 'final' } 'midterm' { 'midterm' } default { 'past exam' } })
     if ($Count -ne 1) { $w += 's' }
     $w
 }
@@ -113,11 +121,11 @@ function Get-JkPaperKindWord([string]$Kind, [int]$Count) {
 function Get-JkExamPapersLine($Data, $Exam, [string]$Key) {
     $p = Get-JkExamPapers $Data $Exam
     if (-not $p -or -not $p.All.Count) { return $null }
-    $parts = @("$($p.Main.Count) $(Get-JkPaperKindWord $p.Kind $p.Main.Count)")
-    if ($p.Also.Count) { $parts += "$($p.Also.Count) $(Get-JkPaperKindWord 'midterm' $p.Also.Count)" }
-    if (-not $p.Main.Count) { $parts = @($parts | Select-Object -Skip 1) }
+    $sets = @($p.Main | Where-Object { Test-JkPaperIsPractice $_ }).Count
+    $parts = @(foreach ($c in @($p.Kind, ($p.Main.Count - $sets)), @('practice', $sets), @('midterm', $p.Also.Count)) { if ($c[1]) { "$($c[1]) $(Get-JkPaperKindWord $c[0] $c[1])" } })
     $done = @($p.All | Where-Object { $_.Done }).Count
-    "$($parts -join ' and ') in the folder, $done done  $($script:G.arrow) jk exam $Key papers"
+    $list = $(if ($parts.Count -gt 2) { "$($parts[0]), $($parts[1]) and $($parts[2])" } else { $parts -join ' and ' })
+    "$list in the folder, $done done  $($script:G.arrow) jk exam $Key papers"
 }
 
 function Format-JkPaperMark($Record) {
@@ -145,7 +153,8 @@ function Show-JkExamPapers($Data, $Exam) {
     $w = Get-JkWidth
     $nameW = [Math]::Max(18, [Math]::Min(44, $w - 46))
     $n = 0
-    $sections = @(@{ Head = (Get-JkPaperKindWord $p.Kind 2); Items = $p.Main }, @{ Head = 'midterms'; Note = '  earlier material, on the final too'; Items = $p.Also })
+    $sets = @($p.Main | Where-Object { Test-JkPaperIsPractice $_ })
+    $sections = @(@{ Head = (Get-JkPaperKindWord $p.Kind 2); Items = @($p.Main | Where-Object { -not (Test-JkPaperIsPractice $_) }) }, @{ Head = 'practice sets'; Items = $sets }, @{ Head = 'midterms'; Note = '  earlier material, on the final too'; Items = $p.Also })
     # a final with no past finals here: its midterms are what there is
     if (-not $p.Main.Count) { Say (Paint 'gray' "  no past $(Get-JkPaperKindWord $p.Kind 2) in the folder; the midterms cover the first part of the course") }
     foreach ($sec in $sections) {

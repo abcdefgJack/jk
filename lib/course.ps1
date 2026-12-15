@@ -102,7 +102,7 @@ function Show-JkCourseBrief($Course) {
         $target = Get-JkTarget $gd $c.key
         if ($m.Graded -gt 0) {
             $need = Get-JkNeededText $target $m
-            & $wrapRow 'marks' "$(Format-JkPct $m.Average) on the $(Format-JkPct $m.Graded 0) graded so far; $($need[0]) on the rest for $(Format-JkPct $target 0)  $($script:G.arrow) jk grade $key" 'muted'
+            & $wrapRow 'marks' "$(Format-JkPct $m.Average) on the $(Format-JkPct $m.Graded 0) graded so far; $($need[0]) on $(if (Test-JkCourseDone $data $c.key $now) { 'what has no mark yet' } else { 'the rest' }) for $(Format-JkPct $target 0)  $($script:G.arrow) jk grade $key" 'muted'
         } elseif ($real) { & $row 'marks' (Paint 'gray' "none recorded yet $($script:G.dash) jk grade import $key copies them from LEARN") }
     } catch { }
 
@@ -110,6 +110,7 @@ function Show-JkCourseBrief($Course) {
     $cls = @((Get-JkClassData).items | Where-Object { $_.course -eq $c.key })
     if ($cls.Count) {
         & $wrapRow 'classes' (($cls | ForEach-Object { "$($_.kind) $(@($_.days) -join '/') $(Format-JkTime $_.start)$(if ($_.end) { "$($script:G.dash)$(Format-JkTime $_.end)" })$(if ($_.room) { " $($script:G.dot) $($_.room)" })" }) -join "   ") 'muted'
+    } elseif ($real -and (Test-JkClassesOver $data $now)) { & $row 'classes' (Paint 'gray' 'over for the term')
     } elseif ($real) { & $row 'classes' (Paint 'gray' "not on your timetable $($script:G.dash) jk class pick $key") }
 
     # the study jk plan has for it today, less what is already done; jk plan start only when what it

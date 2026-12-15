@@ -88,7 +88,7 @@ function Show-JkReview {
     try {
         $jobs = @(Get-JkJobs -Cached)
         if ($jobs.Count) {
-            $sent = @($jobs | Where-Object { $_.State -eq 'applied' })
+            $sent = @($jobs | Where-Object { Test-JkJobSent $_ })
             $thisWk = @($sent | Where-Object { $_.Date -ge $from -and $_.Date -le $now.Date }).Count
             $prevWk = @($sent | Where-Object { $_.Date -ge $from.AddDays(-$Days) -and $_.Date -lt $from }).Count
             $waiting = @(Get-JkJobsWaiting $now).Count
@@ -104,7 +104,12 @@ function Show-JkReview {
     $ahead = @($data.events | Where-Object { -not $_.done -and ($due = Get-JkEventDue $_) -ge $now -and $due -lt $to.AddDays(1) } | Sort-Object { Get-JkEventDue $_ })
     Say ''
     Say (' ' + (Paint 'bold white' "Next $span") + (Paint 'gray' "  $($now.ToString('MMM d', $script:Inv)) $($script:G.dash) $($to.ToString('MMM d', $script:Inv))"))
-    if ($ahead.Count -eq 0) { Say (Paint 'green' '  Nothing due. A good week to get ahead.'); return }
+    if ($ahead.Count -eq 0) {
+        # after the last exam there is nothing to get ahead of
+        $over = $false; try { $over = Test-JkTermDone $data $now } catch { }
+        Say (Paint 'green' $(if ($over) { "  Nothing due: this term's exams and deadlines are behind you $($script:G.check)" } else { '  Nothing due. A good week to get ahead.' }))
+        return
+    }
     # an online exam's "opens" and "closes" rows are one exam
     $exams = (Measure-JkDue $ahead).Exams
     $byDay = $ahead | Group-Object { (Get-JkEventDue $_).Date.ToString('yyyy-MM-dd', $script:Inv) } | Sort-Object Count -Descending

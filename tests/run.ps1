@@ -757,7 +757,7 @@ Test 'at an exam''s end time it is over on every screen: the dashboard and jk ex
         $r = & $look '2026-12-19T21:59:00'
         Assert-True ($r.Dash -match 'CO 367 FINAL\s+NOW' -and $r.Exams -and $r.Due -match '\snow\s') "9:59 pm, under way everywhere: $($r.Dash) | $($r.Exams) | $($r.Due)"
         $r = & $look '2026-12-19T22:00:00'
-        Assert-True ($r.Dash -notmatch 'CO 367 FINAL' -and -not $r.Exams -and $r.Due -match '\sover\s') "10:00 pm, over everywhere: [$($r.Dash)] | [$($r.Exams)] | $($r.Due)"
+        Assert-True ($r.Dash -notmatch 'CO 367 FINAL' -and $r.Exams -notmatch '\d+d\s|now' -and $r.Exams -match 'All written' -and $r.Due -match '\sover\s') "10:00 pm, over everywhere: [$($r.Dash)] | [$($r.Exams)] | $($r.Due)"
     } finally {
         $env:JK_HOME = $saved; $env:JK_NOW = $savedNow; $script:JkConfigCache = $null
     }
@@ -2208,6 +2208,93 @@ Test 'jobs: reads the tracker table, sorts rows into applied / waiting / ruled o
         Assert-Eq $again[0].Company 'Robinhood'
     } finally { Invoke-JkConfig reset jobs.file }
 }
+Test 'jobs: a rejected row is an answer, not waiting on you; it still counts as applied unless its row only records the answer, and jk jobs rejected lists them' {
+    $md = Join-Path $env:JK_HOME 'tracker-rejected.md'
+    $d = [string][char]0x2014
+    [IO.File]::WriteAllLines($md, @(
+            '| Date | Company | Role | Location | Status | Link |', '|---|---|---|---|---|---|',
+            '| 2026-10-20 | Qcorp | ML Compiler Intern | Remote | Rejected 2026-10-21 | |',
+            '| 2026-10-21 | Qcorp | Low Power Intern | Remote | Rejected 2026-10-21 (invite was sent in error) | |',
+            "| 2026-10-19 | Metaco | SWE Intern | Remote | Prescreen SUBMITTED via Career Profile $d page shows completed | |",
+            '| 2026-10-18 | Robco | Reset request | Remote | Support ticket #12 submitted via support.x.test | |',
+            "| 2026-10-10 | Qcorp | ML Compiler Intern | Remote | NOT SUBMITTED $d needs a sign-in | |"), (New-Object Text.UTF8Encoding $false))
+    Set-JkConfig 'jobs.file' $md
+    try {
+        $rows = @(Get-JkJobs)
+        Assert-Eq (($rows | ForEach-Object { $_.State }) -join ',') 'rejected,rejected,applied,todo,todo'
+        Assert-True $rows[4].Resolved 'blocked, then sent (and rejected): no longer waiting'
+        Assert-Eq ((@(Get-JkJobsWaiting) | ForEach-Object { $_.Company }) -join ',') 'Robco' 'the dashboard asks only about the ticket'
+        Assert-Eq (Get-JkJobNote $rows[0]) 'rejected Oct 21'
+        Assert-Eq (Get-JkJobNote $rows[1]) 'rejected Oct 21: invite was sent in error'
+        $sum = (Show-JkJobs 6>&1 | ForEach-Object { "$_" }) -join "`n"
+        Assert-True ($sum -match '2 applied\s+! 1 waiting on you .* 0 ruled out\s+\S 2 rejected') "counts: $(@($sum -split "`n" | Where-Object { $_ -match 'applied' })[0])"
+        $list = (Invoke-JkJobs rejected 6>&1 | ForEach-Object { "$_" }) -join "`n"
+        Assert-True ($list -match '2 rows' -and $list -match 'Low Power' -and $list -notmatch 'Metaco') "jk jobs rejected: $list"
+    } finally { Invoke-JkConfig reset jobs.file }
+}
+Test 'the last exam: jk exam says the course mark each result gives, and once it is written jk exams, jk grade, the course page, jk review and jk plan week stop asking for it' {
+    $saved = $env:JK_HOME; $savedNow = $env:JK_NOW; $savedW = $env:JK_WIDTH
+    $env:JK_HOME = Join-Path $saved 'last-exam'; $script:JkConfigCache = $null; $script:JkDueCache = $null
+    New-Item -ItemType Directory -Force -Path $env:JK_HOME | Out-Null
+    try {
+        $text = { param($sb) (@(& $sb 6>&1 | ForEach-Object { "$_" }) -join "`n") -replace '\s+', ' ' }
+        Assert-True ((& $text { Show-JkExams }) -match 'No exams in jk') 'no exams at all says how to add one'
+        $dd = Get-JkDueData; $a = Resolve-JkCourse $dd 'cs350' -Create; $h = Resolve-JkCourse $dd 'health105' -Create
+        $work = New-JkEvent -Data $dd -Course $a.key -Date ([datetime]'2026-10-05') -Time '23:59' -Title 'Assignment 1' -Weight '35%'
+        $mid = New-JkEvent -Data $dd -Course $a.key -Date ([datetime]'2026-10-29') -Time '16:30' -Title 'Midterm' -Kind 'exam' -Weight '25%'
+        $null = New-JkEvent -Data $dd -Course $a.key -Date ([datetime]'2026-12-17') -Time '16:00' -End '18:30' -Title 'FINAL' -Kind 'exam' -Weight '40%'
+        $null = New-JkEvent -Data $dd -Course $h.key -Date ([datetime]'2026-12-08') -Time '23:59' -Title 'Reflection' -Weight '10%'
+        Set-JkProp $dd 'term' ([pscustomobject]@{ name = 'Fall 2026'; start = '2026-09-09'; classesEnd = '2026-12-08'; examsStart = '2026-12-10'; examsEnd = '2026-12-23' })
+        Save-JkDueData $dd
+        Set-JkConfig 'plan.skip' 'health105'
+        [IO.File]::WriteAllText((Join-Path $env:JK_HOME 'grades.json'), "{""scores"":[{""id"":""$($work.id)"",""score"":100},{""id"":""$($mid.id)"",""score"":43}],""extras"":[],""targets"":[],""nextExtra"":1,""pass"":[{""course"":""$($a.key)"",""kind"":""exam"",""min"":50}]}")
+        $env:JK_WIDTH = '100'
+        $env:JK_NOW = '2026-12-15T12:00:00'
+        $x = & $text { Invoke-JkExams cs350 }
+        Assert-True ($x -match 'a mark here of 60 \S 69[.,]8% \S 70 \S 73[.,]8% \S 80 \S 77[.,]8% \S 90 \S 81[.,]8% for the course') "the if row: $x"
+        Assert-True ($x -match 'you need 86% on this exam, all that is left') "the marks row: $x"
+        Assert-True ($x -match 'the FINAL needs 55%') "before it: $x"
+        Assert-True ((& $text { Show-JkPlanWeek }) -notmatch 'left out') 'a course left out with nothing ahead is not named'
+        $env:JK_NOW = '2026-12-17T20:00:00'
+        $x = & $text { Show-JkExams }
+        Assert-True ($x -match 'All written \S the last was CS 350 FINAL, Thu Dec 17') "jk exams: $x"
+        $x = & $text { Show-JkGrade cs350 }
+        Assert-True ($x -match 'the FINAL \(written, no mark yet\) needs 55%') "jk grade cs350: $x"
+        $x = & $text { Show-JkGradeOverview }
+        Assert-True ($x -match 'with no mark yet \S jk grade import <course>.*jk grade fill asks') "the hint is whole: $x"
+        $x = & $text { Show-JkCourseBrief $a }
+        Assert-True ($x -match '86% on what has no mark yet for 80%' -and $x -match 'classes over for the term' -and $x -notmatch 'jk class pick') "jk cs350: $x"
+        $x = & $text { Show-JkReview }
+        Assert-True ($x -match 'exams and deadlines are behind you' -and $x -notmatch 'get ahead') "jk review: $x"
+        $x = & $text { Show-JkPlanWeek }
+        Assert-True ($x -match 'nothing due in the next seven days' -and $x -notmatch 'nothing planned') "jk plan week: $x"
+    } finally {
+        $env:JK_HOME = $saved; $env:JK_NOW = $savedNow; $env:JK_WIDTH = $savedW; $script:JkConfigCache = $null; $script:JkDueCache = $null
+    }
+}
+Test 'jk stocks: a symbol listed weeks ago says since when, not 1 year or a 20-day average it does not have; the chart row says 3 months' {
+    $savedNow = $env:JK_NOW; $savedCache = $env:JK_CACHE; $savedW = $env:JK_WIDTH
+    $env:JK_CACHE = Join-Path $env:JK_HOME 'newlisting-cache'; New-Item -ItemType Directory -Force -Path $env:JK_CACHE | Out-Null
+    try {
+        $env:JK_NOW = '2026-12-12T12:00:00'; $env:JK_WIDTH = '110'
+        $seed = { param([string]$sym, [int]$n)
+            $days = @(); $d = [datetime]'2026-12-11'
+            while ($days.Count -lt $n) { if ($d.DayOfWeek -notin 'Saturday', 'Sunday') { $days = @($d) + $days }; $d = $d.AddDays(-1) }
+            $ts = @($days | ForEach-Object { [DateTimeOffset]::new($_.AddHours(15), [TimeSpan]::Zero).ToUnixTimeSeconds() })
+            $cl = @(0..($n - 1) | ForEach-Object { 100 + ($_ % 2) })
+            $j = @{ chart = @{ error = $null; result = @(@{ meta = @{ currency = 'USD'; symbol = $sym; fullExchangeName = 'NasdaqGS'; longName = "$sym Inc"; regularMarketPrice = $cl[-1]; regularMarketTime = $ts[-1] }; timestamp = $ts; indicators = @{ quote = @(@{ close = $cl }) } }) } }
+            Write-JkText (Get-JkStockCachePath $sym) ((Get-Date).ToUniversalTime().ToString('o') + "`n" + (ConvertTo-Json $j -Depth 10 -Compress)) }
+        & $seed 'NEWCO' 18; & $seed 'OLDCO' 255
+        $row = { param($o, $k) "$(@($o | Where-Object { $_ -match "^\s+$k\s" })[0])" }
+        $o = @(Show-JkStock NEWCO 6>&1 | ForEach-Object { "$_" }); $all = $o -join "`n"
+        Assert-True ((& $row $o 'moved') -match 'since Nov 18' -and $all -notmatch '1 year|52 weeks') "new: $all"
+        Assert-True ($all -match 'the last 17 days' -and (& $row $o '18 days')) "new, its own day counts: $all"
+        $s = Get-JkStock NEWCO; $t = Get-JkStockRangeText (Get-JkStockStats $s (Get-JkNow)) $s -Plain
+        Assert-True ($t -match 'prices since Nov 18, too new for a 20-day average' -and $t -notmatch 'at its 20-day') "the list line: $t"
+        $o = @(Show-JkStock OLDCO 6>&1 | ForEach-Object { "$_" }); $all = $o -join "`n"
+        Assert-True ((& $row $o 'moved') -match '1 year' -and $all -match '52 weeks' -and $all -match 'the last 20 days' -and (& $row $o '3 months') -and $all -notmatch '6 months') "old: $all"
+    } finally { $env:JK_NOW = $savedNow; $env:JK_CACHE = $savedCache; $env:JK_WIDTH = $savedW }
+}
 Test 'jk review -Days 14 says 14 days throughout and keeps the strip''s last days; jk todo rm alone says how' {
     $p = Get-JkPath 'deadlines.json'
     $saved = $null; if (Test-Path -LiteralPath $p) { $saved = [IO.File]::ReadAllText($p) }
@@ -2784,7 +2871,7 @@ Test 'every safe command and action runs on an empty install without a PowerShel
     # network, real folders, the profile and the morning task, or they wait for someone at the keyboard
     $leave = @(
         'in', 'at', 'focus', 'focus 25', 'focus 50', 'focus 15', 'focus stop', 'plan start', 'due cal', 'due ics', 'due sync', 'due remind', 'due import',
-        'class pick', 'class import', 'jobs', 'jobs todo', 'jobs skipped', 'jobs edit', 'jobs path', 'remind now', 'remind install', 'remind uninstall', 'remind test',
+        'class pick', 'class import', 'jobs', 'jobs todo', 'jobs skipped', 'jobs rejected', 'jobs edit', 'jobs path', 'remind now', 'remind install', 'remind uninstall', 'remind test',
         'grade fill', 'grade import', 'tidy', 'tidy scan', 'tidy apply', 'tidy undo', 'tidy dupes', 'tidy old',
         'cp', 'cp new', 'cp listen', 'cp test', 'cp run', 'cp add', 'cp stress', 'cp open', 'cp clean', 'go', 'mark', 'find', 'grep', 'grep all', 'recent', 'repos', 'sys', 'pdf',
         'clip', 'clip ocr', 'clip unwrap', 'clip count', 'clip plain', 'shots', 'shots find', 'shots file', 'shots old', 'shots forget',
@@ -4031,6 +4118,35 @@ Test 'jk stocks abroad: Shanghai days by their own date, the close Yahoo leaves 
         Assert-True ($txt -match "Thu Nov 26 . Shanghai opens at $(& $hm '2026-11-26T20:30') . Shenzhen opens at") "each market in the header: $txt"
     } finally {
         $env:JK_HOME = $saved; $env:JK_NOW = $savedNow; $env:JK_WIDTH = $savedW; $env:JK_CACHE = $savedCache; $script:JkConfigCache = $null
+    }
+}
+Test 'jk exam <course> papers: practice sets are a section of their own after the past papers, not past finals, numbered as shown' {
+    $saved = $env:JK_HOME; $savedNow = $env:JK_NOW; $savedW = $env:JK_WIDTH
+    $env:JK_HOME = Join-Path $saved 'practice-home'; $script:JkConfigCache = $null; $script:JkDueCache = $null
+    New-Item -ItemType Directory -Force -Path $env:JK_HOME | Out-Null
+    $top = Join-Path $env:JK_HOME 'courses'; $dir = Join-Path $top 'CS350'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    foreach ($n in 'CS350-final-practice-part1-disks.pdf', 'CS350-final-practice-part2-fs.pdf', 'sample-final.pdf', 'F19-practice-final.pdf', 'W20-midterm.pdf') { Set-Content -LiteralPath (Join-Path $dir $n) 'x' }
+    try {
+        Set-JkConfig 'tidy.courses' $top
+        $env:JK_NOW = '2026-12-15T10:00:00'; $env:JK_WIDTH = '110'
+        $d = Get-JkDueData; $c = Resolve-JkCourse $d 'cs350' -Create
+        $null = New-JkEvent -Data $d -Course $c.key -Date ([datetime]'2026-12-17') -Time '16:00' -Title 'FINAL' -Weight '40%' -Kind 'exam'
+        Save-JkDueData $d
+        $out = @(Invoke-JkExams cs350 papers 6>&1 | ForEach-Object { "$_" })
+        $seen = @($out | ForEach-Object { if ($_ -match '^ (Finals|Practice Sets|Midterms)') { $Matches[1] } elseif ($_ -match '^\s+(\d) \S .*?([\w-]+)\.pdf') { "$($Matches[1])=$($Matches[2])" } }) -join ' '
+        Assert-Eq $seen 'Finals 1=F19-practice-final 2=sample-final Practice Sets 3=CS350-final-practice-part1-disks 4=CS350-final-practice-part2-fs Midterms 5=W20-midterm'
+        Assert-Eq ((@(Get-JkFindLast) | ForEach-Object { Split-Path $_ -Leaf }) -join ',') 'F19-practice-final.pdf,sample-final.pdf,CS350-final-practice-part1-disks.pdf,CS350-final-practice-part2-fs.pdf,W20-midterm.pdf' 'jk find -o opens them by the same numbers'
+        $x = Select-JkComingExam (Get-JkDueData) @('cs350')
+        $l = Get-JkExamPapersLine (Get-JkDueData) $x 'cs350'
+        Assert-True ($l -match '^2 finals, 2 practice sets and 1 midterm in the folder, 0 done') "jk exam's line: $l"
+        # no real past final at all: says so, then the sets
+        Remove-Item -LiteralPath (Join-Path $dir 'sample-final.pdf'), (Join-Path $dir 'F19-practice-final.pdf')
+        $l = Get-JkExamPapersLine (Get-JkDueData) $x 'cs350'
+        Assert-True ($l -match '^2 practice sets and 1 midterm in the folder') "jk exam's line without finals: $l"
+        Assert-True (((Invoke-JkExams cs350 papers 6>&1 | ForEach-Object { "$_" }) -join "`n") -notmatch '(?m)^ Finals') 'no empty Finals section'
+    } finally {
+        $env:JK_HOME = $saved; $env:JK_NOW = $savedNow; $env:JK_WIDTH = $savedW; $script:JkConfigCache = $null; $script:JkDueCache = $null
     }
 }
 Test 'jk exam <course> papers: the past papers for its next exam, paired with their solutions, newest term first, and which are done' {

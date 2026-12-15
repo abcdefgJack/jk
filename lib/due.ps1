@@ -315,6 +315,19 @@ function Get-JkTermInfo {
     }
 }
 
+# The stored term's classes have ended (a term with no dates says nothing, so no).
+function Test-JkClassesOver($Data, [datetime]$Now = (Get-JkNow)) {
+    $i = Get-JkTermInfo $Data $Now
+    [bool]($i -and $i.Phase -in 'study', 'exams', 'after', 'next')
+}
+
+# Classes are over, there were exams, and nothing at all is still ahead.
+function Test-JkTermDone($Data, [datetime]$Now = (Get-JkNow)) {
+    if (-not (Test-JkClassesOver $Data $Now)) { return $false }
+    if (-not @($Data.events | Where-Object { $_.kind -eq 'exam' }).Count) { return $false }
+    -not @($Data.events | Where-Object { -not $_.done -and (Get-JkExamEnd $_) -gt $Now }).Count
+}
+
 # Waterloo's three terms by month: Winter (Jan-Apr), Spring (May-Aug), Fall (Sep-Dec).
 function Get-JkSeasonName([datetime]$Date) {
     $season = 'Fall'
@@ -663,7 +676,7 @@ function Show-JkExamBrief {
             $bits = @(foreach ($t in 70, 60, 50) { if ($t -lt $target - 5) { $n = 100 * ($t - $m.Banked) / $restAll; if ($n -gt 0 -and $n -le 90) { "$t% takes $([int][Math]::Round($n))%" } } })
             if ($bits.Count) { $lower = " ($(@($bits | Select-Object -First 2) -join ', '))" }
         }
-        & $wrapRow 'marks' "$(Format-JkPct $m.Average) on the $(Format-JkPct $m.Graded 0) graded so far; to finish at $(Format-JkPct $target 0) you need $($need[0]) on the rest, this exam included$lower" 'muted'
+        & $wrapRow 'marks' "$(Format-JkPct $m.Average) on the $(Format-JkPct $m.Graded 0) graded so far; to finish at $(Format-JkPct $target 0) you need $($need[0]) on $(if ($restAll -gt 0.0001 -and $restAll - $wt -le 0.0001) { 'this exam, all that is left' } else { 'the rest, this exam included' })$lower" 'muted'
     } else {
         & $wrapRow 'marks' "none recorded for this course yet $($script:G.dash) jk grade fill, then this says what you need on it" 'gray'
     }
@@ -683,11 +696,17 @@ function Show-JkExamBrief {
             $hypo = [pscustomobject]@{ scores = $scores; extras = $gd.extras; targets = $gd.targets; nextExtra = $gd.nextExtra }
             $mh = Measure-JkGrade (Get-JkGradeItems $data $hypo $e.course) (Get-JkGradeRules $data $e.course)
             $restH = $mh.Remaining + [double]$mh.Unlisted
-            [pscustomobject]@{ Text = "$p $($script:G.arrow) $((Get-JkNeededText $target $mh)[0])"; Most = $mh.Banked + $restH; Mark = $p
+            [pscustomobject]@{ Text = "$p $($script:G.arrow) $((Get-JkNeededText $target $mh)[0])"; Most = $mh.Banked + $restH; Mark = $p; Rest = $restH
                 Reach = $(if ($restH -gt 0.0001) { 100 * ($target - $mh.Banked) / $restH -le 100 } else { $mh.Banked -ge $target }) }
         }
         $note = ''; if ($m.Graded -le 0) { $note = ' (no marks in yet, so all the other work counts as still to come)' }
-        if (-not @($cells | Where-Object { $_.Reach }).Count) {
+        if (-not @($cells | Where-Object { $_.Rest -gt 0.0001 }).Count) {
+            # nothing else is left: each mark settles the course ("60 -> out of reach" three times and
+            # "90 -> done on the rest" said which side of 80% it lands, not where)
+            $ends = @($cells | ForEach-Object { "$($_.Mark) $($script:G.arrow) $(Format-JkPct $_.Most)" })
+            & $wrapRow 'if' "a mark here of $($ends -join "  $($script:G.dot)  ") for the course" 'muted'
+        }
+        elseif (-not @($cells | Where-Object { $_.Reach }).Count) {
             # the target is gone whatever the mark ("60 -> 211% (!)" four times says nothing): where the
             # course can still end, with full marks on everything else
             $most = @($cells | ForEach-Object { "$($_.Mark) $($script:G.arrow) $([int][Math]::Floor($_.Most))%" })
@@ -778,6 +797,15 @@ function Show-JkExams {
         $rows.Add([pscustomobject]@{ E = $e; Win = $win })
     }
     Write-JkHeader 'Upcoming exams' "$($rows.Count) left this term"
+    if (-not $rows.Count) {
+        $was = @($data.events | Where-Object { $_.kind -eq 'exam' -and [string]$_.title -notmatch '(?i)\s+opens?$' } | Sort-Object { Get-JkEventDue $_ })
+        if ($was.Count) {
+            $l = $was[-1]
+            Say ('  ' + (Paint 'green' "All written $($script:G.check)") + (Paint 'gray' "  the last was $(Get-JkCourseLabel $l $cmap) $(([string]$l.title -replace '(?i)\s+closes?$', '').Trim()), $((Get-JkEventDue $l).ToString('ddd MMM d', $script:Inv))"))
+            Say (Paint 'gray' "  jk grade shows what the marks still to come need to be")
+        } else { Say (Paint 'gray' '  No exams in jk: jk due add cs350 Midterm nov 2 7pm -Exam adds one, jk due sync brings them from LEARN') }
+        return
+    }
     # under each course's next exam: what its marks need (the target, and the pass rule)
     $gd = $null; try { $gd = Get-JkGradeData } catch { }
     $needShown = @{}

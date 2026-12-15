@@ -158,34 +158,48 @@ function Get-JkPassRules($GradeData, [string]$CourseKey) {
     @(@(Get-JkProp $GradeData 'pass' @()) | Where-Object { $_.course -eq $CourseKey })
 }
 
+# Nothing with a weight left to hand in or write in a course: what is ungraded only waits for its mark.
+function Test-JkCourseDone($Data, [string]$CourseKey, [datetime]$Now = (Get-JkNow)) {
+    $mine = @($Data.events | Where-Object { $_.course -eq $CourseKey -and (Get-JkWeightValue $_.weight) -gt 0 })
+    $mine.Count -gt 0 -and -not @($mine | Where-Object { -not $_.done -and (Get-JkExamEnd $_) -gt $Now }).Count
+}
+
 # Each rule measured: the weight of its kind, the average so far, and what its ungraded part needs.
 # Need: the average on what is left of that kind for the rule to hold (<= 0: it holds already;
 # > 100: out of reach). Left names the ungraded items of that kind ("FINAL").
 function Measure-JkPassRules($Data, $GradeData, [string]$CourseKey) {
     $rules = @(Get-JkPassRules $GradeData $CourseKey)
     if (-not $rules.Count) { return @() }
-    $kindOf = @{}
-    foreach ($e in @($Data.events)) { if ($e.course -eq $CourseKey) { $kindOf[[string]$e.id] = [string]$e.kind } }
+    $kindOf = @{}; $ahead = @{}; $now = Get-JkNow
+    foreach ($e in @($Data.events)) {
+        if ($e.course -ne $CourseKey) { continue }
+        $kindOf[[string]$e.id] = [string]$e.kind
+        $ahead[[string]$e.id] = -not $e.done -and (Get-JkExamEnd $e) -gt $now
+    }
     # a window's mark can sit on its opening half: look up the kind by either half
     foreach ($e in @($Data.events)) {
         if ($e.course -ne $CourseKey -or [string]$e.title -notmatch '(?i)\s+(opens?|closes?)$') { continue }
         $win = Get-JkEventWindow $e $Data
-        if ($win) { $kindOf[[string]$win.Open.id] = [string]$win.Close.kind }
+        if ($win) { $kindOf[[string]$win.Open.id] = [string]$win.Close.kind; $ahead[[string]$win.Open.id] = $ahead[[string]$win.Close.id] }
     }
     $items = @(Get-JkGradeItems $Data $GradeData $CourseKey)
     foreach ($r in $rules) {
         $mine = @($items | Where-Object { $isExam = (-not $_.Extra) -and $kindOf[[string]$_.Key] -eq 'exam'; if ($r.kind -eq 'exam') { $isExam } else { -not $isExam } })
-        $w = 0.0; $gw = 0.0; $b = 0.0; $left = @()
+        $w = 0.0; $gw = 0.0; $b = 0.0; $left = @(); $toDo = 0
         foreach ($i in $mine) {
             $w += $i.Weight
-            if ($null -ne $i.Score) { $gw += $i.Weight; $b += $i.Score * $i.Weight / 100 } else { $left += $i.Title }
+            if ($null -ne $i.Score) { $gw += $i.Weight; $b += $i.Score * $i.Weight / 100 } else {
+                $left += $i.Title
+                # an added part (participation) has no date: it may still be to come
+                if ($i.Extra -or $ahead[[string]$i.Key]) { $toDo++ }
+            }
         }
         $rest = $w - $gw
         $need = $null
         if ($rest -gt 0.0001) { $need = 100 * ([double]$r.min * $w / 100 - $b) / $rest }
         [pscustomobject]@{
             Kind = [string]$r.kind; Min = [double]$r.min; Cap = $(if ($null -ne (Get-JkProp $r 'cap' $null)) { [double]$r.cap } else { $null })
-            Weight = $w; Graded = $gw; Average = $(if ($gw -gt 0) { 100 * $b / $gw } else { $null }); Need = $need; Left = @($left)
+            Weight = $w; Graded = $gw; Average = $(if ($gw -gt 0) { 100 * $b / $gw } else { $null }); Need = $need; Left = @($left); Written = ($left.Count -gt 0 -and -not $toDo)
             Held = $(if ($rest -le 0.0001) { $gw -gt 0 -and 100 * $b / $gw -ge [double]$r.min } else { $need -le 0 })
         }
     }
@@ -199,6 +213,8 @@ function Format-JkPassRule($R) {
     $cap = $(if ($null -ne $R.Cap) { " or the course is capped at $(Format-JkPct $R.Cap 0)" } else { ' to pass' })
     $so = $(if ($null -ne $R.Average) { "$(Format-JkPct $R.Average) so far" } else { 'nothing marked yet' })
     $rest = $(if ($R.Left.Count -eq 1) { "the $($R.Left[0])" } elseif ($R.Left.Count) { "the rest of them" } else { '' })
+    # written already: the need is what its mark has to come back as, not something to study for
+    if ($R.Written) { $rest += $(if ($R.Kind -eq 'exam') { ' (written, no mark yet)' } else { ' (handed in, no mark yet)' }) }
     if ($null -eq $R.Need) {
         $st = $(if ($R.Held) { 'green' } else { 'red' })
         return @("$txt$cap`: $so, $(if ($R.Held) { "held $($script:G.check)" } else { 'not held' })", $st)
@@ -330,7 +346,11 @@ function Show-JkGradeOverview {
     if ($passLines.Count) { Say ''; foreach ($l in $passLines) { Write-JkTip ('  ' + (Paint 'bold white' (Fit 'pass' 7))) 9 $l 'white' -Indent 9 } }
     Say ''
     $unmarked = @(Get-JkUnmarkedItems).Count
-    if ($unmarked) { Say ('  ' + (Paint 'amber' "$(Format-JkCount $unmarked 'past item') with no mark yet") + (Paint 'gray' "  $($script:G.arrow) ") + (Paint 'cyan' 'jk grade import <course>') + (Paint 'gray' ' reads a copied LEARN Grades page, or ') + (Paint 'cyan' 'jk grade fill') + (Paint 'gray' ' asks')) }
+    if ($unmarked) {
+        # wrapped: at 100 columns the end of it, jk grade fill, was cut off
+        $head = "$(Format-JkCount $unmarked 'past item') with no mark yet"
+        Write-JkTip ('  ' + (Paint 'amber' $head) + (Paint 'gray' "  $($script:G.arrow) ")) (6 + $head.Length) 'jk grade import <course> reads a copied LEARN Grades page, jk grade fill asks for them one by one' 'muted' -Indent 4
+    }
     Say (Paint 'gray' "  jk grade <course>  $($script:G.dot)  jk grade set <id> 17/20  $($script:G.dot)  jk grade target <course> 85")
 }
 

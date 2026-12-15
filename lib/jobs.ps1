@@ -7,6 +7,7 @@
 #   jk jobs stripe          every row for a company or role, with its link
 #   jk jobs todo            everything still waiting on you
 #   jk jobs skipped         what was ruled out, and why
+#   jk jobs rejected        who said no, and when
 #   jk jobs edit            open the tracker
 
 $script:Inv = [Globalization.CultureInfo]::InvariantCulture
@@ -29,13 +30,23 @@ function Find-JkJobsFile {
 }
 
 # applied | todo (waiting on you: sign-in, MFA, take-home, queued, half-filled) |
-# skip (ruled out: not eligible, closed, below the pay floor, decided against)
+# rejected (sent, and they said no) | skip (ruled out: not eligible, closed, below the pay floor,
+# decided against)
 function Get-JkJobState([string]$Status) {
     $s = $Status.Trim()
     if ($s -match '^(SKIPPED|CANCELLED|Closed|Not eligible|Withdrawn|Excluded|User decided not|Decided not)') { return 'skip' }
     if ($s -match '^not submitted' -and $s -match 'C\$\d+\s*/\s*h|below|floor|threshold|no longer|not found|delisted|not eligible') { return 'skip' }
-    if ($s -match '^(submitted|applied|direct\b[^.;]*\bsubmitted)' -or $s -match '^[^.;]{0,40}\bsubmitted successfully') { return 'applied' }
+    # an answer is not something you still have to do: it sat under "waiting on you" for three weeks
+    if ($s -match '^(rejected|not selected|unsuccessful)\b') { return 'rejected' }
+    if ($s -match '^(submitted|applied|prescreen submitted|direct\b[^.;]*\bsubmitted)' -or $s -match '^[^.;]{0,40}\bsubmitted successfully') { return 'applied' }
     'todo'
+}
+
+# Was an application sent? A rejected one was, unless its row only records the answer: "Rejected
+# 2026-12-03" dated 2026-12-03 is the day they wrote, not a day you applied.
+function Test-JkJobSent($Row) {
+    if ($Row.State -eq 'applied') { return $true }
+    $Row.State -eq 'rejected' -and -not ([string]$Row.Status).Contains($Row.Date.ToString('yyyy-MM-dd', $script:Inv))
 }
 
 # Comparable role name: "SWE Intern, Backend (Summer 2027) (gh 123)" -> "swe intern backend"
@@ -102,7 +113,7 @@ function Get-JkJobs {
     # a row that was blocked and then applied to (same company, same role) is no longer waiting.
     # Roles must match exactly once ids in brackets are dropped: "Intern" vs "Intern, Web" are
     # different applications.
-    $applied = @($rows | Where-Object { $_.State -eq 'applied' })
+    $applied = @($rows | Where-Object { $_.State -in 'applied', 'rejected' })
     foreach ($r in $rows) {
         if ($r.State -ne 'todo') { continue }
         $k = Get-JkJobKey $r.Role
@@ -170,7 +181,7 @@ function Get-JkJobNearMiss($Rows, [string[]]$Words, $Regexes) {
         }
         if ($score) {
             $g = $c.Group
-            [pscustomobject]@{ Company = $g.Name; Rows = $g.Count; Applied = @($g.Group | Where-Object { $_.State -eq 'applied' }).Count; Try = ($try -join ' '); Score = $score }
+            [pscustomobject]@{ Company = $g.Name; Rows = $g.Count; Applied = @($g.Group | Where-Object { Test-JkJobSent $_ }).Count; Try = ($try -join ' '); Score = $score }
         }
     }
     @($out | Sort-Object @{ e = 'Score'; Descending = $true }, @{ e = 'Rows'; Descending = $true } | Select-Object -First 4)
@@ -189,6 +200,14 @@ function Get-JkJobNote($Row) {
         if ($s -cmatch '\b[Vv]ia\s+([A-Za-z][\w.]*(?:\s+[A-Z][\w.]*)?)') { return "via $($Matches[1])" }
         return 'submitted'
     }
+    # "Rejected 2026-12-03 (no OA for this role)" -> "rejected Dec 3: no OA for this role"
+    if ($Row.State -eq 'rejected') {
+        if ($s -notmatch '^(?<w>\D+?)\s+(?:on\s+)?(?<d>\d{4}-\d{2}-\d{2})(?<rest>.*)$') { return $s }
+        $word = $Matches['w']; $day = ConvertFrom-JkDateText $Matches['d']; $why = $Matches['rest'].Trim()
+        if (-not $day) { return $s }
+        $why = ($why -replace '^\((.*)\)$', '$1' -replace '^[\s:;,.\p{Pd}]+', '').Trim()
+        return "$($word.ToLowerInvariant()) $($day.ToString('MMM d', $script:Inv))$(if ($why) { ": $why" })"
+    }
     # drop a short leading state ("NOT SUBMITTED -", "Blocked -") and keep the reason
     if ($s -match '^(.{0,26}?)\s\p{Pd}\s+(.+)$') { return $Matches[2] }
     $s
@@ -205,6 +224,7 @@ function Format-JkJobLine($Row, [int]$Width, [datetime]$Now = (Get-JkNow)) {
     $stale = Test-JkJobStale $Row $Now
     $glyph = switch ($Row.State) {
         'applied' { Paint 'green' $script:G.check }
+        'rejected' { Paint 'gray' $script:G.cross }
         'todo' { if ($stale) { Paint 'gray' '!' } else { Paint 'amber' '!' } }
         default { Paint 'gray' $script:G.dash }
     }
@@ -224,7 +244,8 @@ function Show-JkJobs {
     $rows = @(Get-JkJobs $path)
     $now = Get-JkNow
     $w = Get-JkWidth
-    $applied = @($rows | Where-Object { $_.State -eq 'applied' })
+    $applied = @($rows | Where-Object { Test-JkJobSent $_ })
+    $no = @($rows | Where-Object { $_.State -eq 'rejected' })
     $todo = @($rows | Where-Object { $_.State -eq 'todo' -and -not $_.Resolved })
     $skip = @($rows | Where-Object { $_.State -eq 'skip' })
     $right = Format-JkCount $rows.Count 'row'
@@ -233,7 +254,8 @@ function Show-JkJobs {
     $fresh = @($todo | Where-Object { -not (Test-JkJobStale $_ $now) }).Count
     $freshTxt = ''
     if ($todo.Count) { $freshTxt = Paint 'gray' " ($fresh from the last $($script:JkJobStaleDays) days)" }
-    Say ('  ' + (Paint 'green' "$($script:G.check) $($applied.Count) applied") + '   ' + (Paint 'amber' "! $($todo.Count) waiting on you") + $freshTxt + '   ' + (Paint 'gray' "$($script:G.dash) $($skip.Count) ruled out"))
+    $noTxt = ''; if ($no.Count) { $noTxt = '   ' + (Paint 'gray' "$($script:G.cross) $($no.Count) rejected") }
+    Say ('  ' + (Paint 'green' "$($script:G.check) $($applied.Count) applied") + '   ' + (Paint 'amber' "! $($todo.Count) waiting on you") + $freshTxt + '   ' + (Paint 'gray' "$($script:G.dash) $($skip.Count) ruled out") + $noTxt)
     $unread = @(Get-JkJobsUnread)
     if ($unread.Count) {
         $more = ''; if ($unread.Count -gt 1) { $more = " (+$($unread.Count - 1) more)" }
@@ -266,15 +288,15 @@ function Show-JkJobs {
         Say ('  ' + (Paint 'gray' 'Most applied: ') + (($top | ForEach-Object { "$($_.Name) $($_.Count)" }) -join (Paint 'gray' "  $($script:G.dot)  ")))
     }
     Say ''
-    Say (Paint 'gray' "  jk jobs <company or role>  $($script:G.dot)  jk jobs todo  $($script:G.dot)  jk jobs skipped  $($script:G.dot)  jk jobs edit")
+    Say (Paint 'gray' "  jk jobs <company or role>  $($script:G.dot)  jk jobs todo  $($script:G.dot)  jk jobs skipped  $($script:G.dot)  $(if ($no.Count) { "jk jobs rejected  $($script:G.dot)  " })jk jobs edit")
 }
 
 function Show-JkJobList {
-    param([ValidateSet('todo', 'skip')][string]$State)
+    param([ValidateSet('todo', 'skip', 'rejected')][string]$State)
     $rows = @(Get-JkJobs)
     $w = Get-JkWidth
     $pick = @($rows | Where-Object { $_.State -eq $State -and -not $_.Resolved } | Sort-Object Date, N -Descending)
-    $title = 'Waiting on you'; if ($State -eq 'skip') { $title = 'Ruled out' }
+    $title = 'Waiting on you'; if ($State -eq 'skip') { $title = 'Ruled out' } elseif ($State -eq 'rejected') { $title = 'Rejected' }
     Write-JkHeader "Jobs $($script:G.dot) $title" "$($pick.Count) row$(if ($pick.Count -ne 1) { 's' })"
     if (-not $pick.Count) { Say (Paint 'green' '  Nothing here.'); return }
     foreach ($r in $pick) { Say (Format-JkJobLine $r $w) }
@@ -294,7 +316,7 @@ function Find-JkJobs {
             $hay = @(Get-JkJobTokens "$($_.Company) $($_.Role) $($_.Where)") -join ' '
             -not @($res | Where-Object { -not $_.IsMatch($hay) }).Count
         } | Sort-Object Date, N -Descending)
-    $nApplied = @($hits | Where-Object { $_.State -eq 'applied' }).Count
+    $nApplied = @($hits | Where-Object { Test-JkJobSent $_ }).Count
     Write-JkHeader "Jobs $($script:G.dot) $Query" "$($hits.Count) row$(if ($hits.Count -ne 1) { 's' }) $($script:G.dot) $nApplied applied"
     if (-not $hits.Count) {
         $near = @(Get-JkJobNearMiss $rows $words $res)
@@ -323,6 +345,7 @@ function Invoke-JkJobs {
         switch -Regex ($a[0].ToLower()) {
             '^(todo|waiting|blocked)$' { Show-JkJobList -State todo; return }
             '^(skipped|skip|ruled)$' { Show-JkJobList -State skip; return }
+            '^(rejected|rejections?|answers?)$' { Show-JkJobList -State rejected; return }
             '^(edit|open|path|file|where)$' {
                 $p = Find-JkJobsFile
                 if (-not $p) { throw 'no tracker found; jk config set jobs.file <path>' }
