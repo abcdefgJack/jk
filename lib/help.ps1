@@ -310,6 +310,7 @@ jk jobs robinhood backend      all words must match (company, role or location),
                                and with no full match it names the closest companies, typos included
 jk jobs todo                   everything still waiting on you: sign-ins, MFA, take-homes, queued
 jk jobs skipped                what was ruled out, and why
+jk jobs rejected               who said no, and when (they still count as applied)
 jk jobs edit | jk jobs path    open the tracker | print where it is
 Reads job_application_tracker.md (a markdown table: Date | Company | Role | Location | Status | Link)
 from a Desktop folder, or jk config set jobs.file <path>. Read-only: jk never changes the tracker.

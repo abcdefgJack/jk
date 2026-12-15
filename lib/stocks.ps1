@@ -249,7 +249,10 @@ function Get-JkStockStats($S, [datetime]$Now, [int]$Window = 20, [int]$Back = 12
         $floor = $ref * (1 - $limit); $cap = $ref * (1 + $limit)
         $lo = [Math]::Max($lo, $floor); $hi = [Math]::Min($hi, $cap); $lo2 = [Math]::Max($lo2, $floor); $hi2 = [Math]::Min($hi2, $cap)
     }
+    # a symbol listed within the year has no "1 year": its longest move is since its first day
+    $since = $(if ($bars.Count -and ($bars[-1].Date - $bars[0].Date).TotalDays -lt 350) { $bars[0].Date } else { $null })
     [pscustomobject]@{
+        Since = $since; SigmaDays = [Math]::Min($Window, $ret.Count)
         Symbol = $S.Symbol; State = $state; Price = $price; Ref = $ref; RefDay = $(if ($n) { $settled[-1].Date } else { $null })
         Day = $day; D5 = & $chg 5; D21 = & $chg 21; D63 = & $chg 63; Year = $(if ($m -ge 2) { $all[$m - 1] / $all[0] - 1 } else { $null })
         Sigma = $sig; SigmaBefore = $sigBefore; Avg20 = $avg; Spread = $spread
@@ -387,7 +390,7 @@ function Show-JkStocks {
         $cur = $(if ($s.Currency -and $s.Currency -ne 'USD') { " $($s.Currency)" } else { '' })
         $line = '  ' + (Paint 'bold white' (Fit $s.Symbol 9)) + (Fit ((Format-JkPrice $x.Price) + $cur) 13 -Right) + '  ' + (Paint (Get-JkPctStyle $x.Day) (Fit (Format-JkStockPct $x.Day 2) 8 -Right))
         $tail = ''
-        foreach ($p in @(@('5d', $x.D5), @('1m', $x.D21), @('3m', $x.D63), @('1y', $x.Year))) {
+        foreach ($p in @(@('5d', $x.D5), @('1m', $x.D21), @('3m', $x.D63), @($(if ($x.Since) { "since $($x.Since.ToString('MMM d', $script:Inv))" } else { '1y' }), $x.Year))) {
             if ($null -ne $p[1]) { $tail += '   ' + (Paint 'gray' $p[0]) + ' ' + (Paint (Get-JkPctStyle $p[1]) (Format-JkStockPct $p[1])) }
         }
         $spark = Get-JkSparkline $x.Closes 20
@@ -412,6 +415,8 @@ function Get-JkStockRangeText($X, $S, [switch]$Plain) {
     $rng = "$(Format-JkPrice $X.Lo) - $(Format-JkPrice $X.Hi)"
     $pm = "$script:JkPm$(Format-JkStockPct $X.Spread | ForEach-Object { $_.TrimStart('+') })"
     $trend = $(switch ($X.Trend) { 1 { "above its 20-day average $($script:G.up)" } -1 { "below its 20-day average $($script:G.down)" } default { 'at its 20-day average' } })
+    # under 20 closes there is no average to be at
+    if ($X.Avg20 -le 0) { $trend = $(if ($X.Since) { "prices since $($X.Since.ToString('MMM d', $script:Inv)), too new for a 20-day average" } else { 'too few days for a 20-day average' }) }
     switch ($X.State) {
         'open' {
             $where = $(if ($X.Inside) { & $p 'green' 'inside so far' } elseif ($X.Price -gt $X.Hi) { & $p 'yellow' 'above it so far' } else { & $p 'yellow' 'below it so far' })
@@ -438,20 +443,21 @@ function Show-JkStock([string]$Symbol) {
     $dayWord = $(switch ($x.State) { 'open' { 'today so far' } 'after' { 'today' } default { "on $($x.RefDay.ToString('ddd MMM d', $script:Inv))" } })
     & $row 'price' ((Paint 'bold white' (Format-JkPrice $x.Price)) + '  ' + (Paint (Get-JkPctStyle $x.Day) (Format-JkStockPct $x.Day 2)) + (Paint 'gray' " $dayWord"))
     $moves = @()
-    foreach ($p in @(@('5 days', $x.D5), @('1 month', $x.D21), @('3 months', $x.D63), @('1 year', $x.Year))) {
+    foreach ($p in @(@('5 days', $x.D5), @('1 month', $x.D21), @('3 months', $x.D63), @($(if ($x.Since) { "since $($x.Since.ToString('MMM d', $script:Inv))" } else { '1 year' }), $x.Year))) {
         if ($null -ne $p[1]) { $moves += (Paint 'gray' "$($p[0]) ") + (Paint (Get-JkPctStyle $p[1]) (Format-JkStockPct $p[1])) }
     }
     & $row 'moved' ($moves -join '   ')
     $off = $(if ($s.High52 -gt 0) { 1 - $x.Price / $s.High52 } else { 0 })
     $offText = $(if ($off -le 0.005) { 'at its high' } else { "$(Format-JkStockPct $off | ForEach-Object { $_.TrimStart('+') }) below the high" })
-    & $row '52 weeks' ("$(Format-JkPrice $s.Low52) - $(Format-JkPrice $s.High52)" + (Paint 'gray' "  $offText"))
+    if ($x.Since) { $offText += " $($script:G.dot) its prices start $($x.Since.ToString('MMM d', $script:Inv))" }
+    & $row $(if ($x.Since) { 'low - high' } else { '52 weeks' }) ("$(Format-JkPrice $s.Low52) - $(Format-JkPrice $s.High52)" + (Paint 'gray' "  $offText"))
     if ($x.Sigma -gt 0) {
         $lively = ''
         if ($x.SigmaBefore -gt 0) {
             $r = $x.Sigma / $x.SigmaBefore
             $lively = $(if ($r -ge 1.25) { ', livelier than the 20 days before' } elseif ($r -le 0.8) { ', calmer than the 20 days before' } else { ', about as before' })
         }
-        & $row 'a day' ("$script:JkPm$((Format-JkStockPct $x.Sigma 2).TrimStart('+'))" + (Paint 'gray' " a typical move (the last 20 days$lively)"))
+        & $row 'a day' ("$script:JkPm$((Format-JkStockPct $x.Sigma 2).TrimStart('+'))" + (Paint 'gray' " a typical move (the last $($x.SigmaDays) days$lively)"))
         $nextWord = $(if ($x.State -in 'open', 'after') { 'today' } else { 'next close' })
         & $row $nextWord ("$(Format-JkPrice $x.Lo) - $(Format-JkPrice $x.Hi)" + (Paint 'gray' ' (4 days in 5)    ') + "$(Format-JkPrice $x.Lo2) - $(Format-JkPrice $x.Hi2)" + (Paint 'gray' ' (19 in 20)'))
         $wk = $x.Spread * [Math]::Sqrt(5.0)
@@ -464,7 +470,9 @@ function Show-JkStock([string]$Symbol) {
         & $row 'trend' ($tw + $rec)
     }
     if ($x.Tried) { & $row 'ranges held' ((Format-JkPctOf $x.Held $x.Tried) + (Paint 'gray' " of the last $($x.Tried) days (aim: 80%)")) }
-    & $row '6 months' (Paint 'blue' (Get-JkSparkline $x.Closes ([Math]::Min(63, [Math]::Max(20, (Get-JkWidth) - 20)))))
+    # one bar a trading day: 63 are three months (it said 6)
+    $bar = [Math]::Min(63, [Math]::Min(@($x.Closes).Count, [Math]::Max(20, (Get-JkWidth) - 20)))
+    & $row $(if ($bar -ge 60) { '3 months' } else { "$bar days" }) (Paint 'blue' (Get-JkSparkline $x.Closes $bar))
     # the last ten settled days, each against the range the 20 days before it gave
     # a reply with no trading hours (Yahoo leaves them out at times) has no session to set apart
     $sessionDay = $(if ($s.Open) { (ConvertTo-JkMarketTime $s $s.Open).Date } else { $null })

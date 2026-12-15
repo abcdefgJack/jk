@@ -321,7 +321,9 @@ function Get-JkPlanToday {
 # Why the plan is not by weight alone, a line each: the courses left out, and what the marks change.
 function Get-JkPlanNotes($Plan, $Cmap, $Data) {
     $notes = @()
-    $skip = @(Get-JkPlanSkip $Data)
+    # a course left out is worth a line only while it has something left to leave out
+    $now = Get-JkNow
+    $skip = @(Get-JkPlanSkip $Data | Where-Object { $k = $_; @($Data.events | Where-Object { $_.course -eq $k -and -not $_.done -and (Get-JkExamEnd $_) -gt $now }).Count })
     if ($skip.Count) {
         $names = @($skip | ForEach-Object { Get-JkCourseLabel ([pscustomobject]@{ course = $_ }) $Cmap })
         $notes += "left out: $($names -join ', ')  (jk config set plan.skip off brings $(if ($names.Count -eq 1) { 'it' } else { 'them' }) back)"
@@ -407,7 +409,14 @@ function Show-JkPlanWeek {
     Write-JkHeader 'Study week' "budget $(Format-JkMinutes ([double](Get-JkConfig $key) * 60))/day $($script:G.dot) jk config set $key $([int](Get-JkConfig $key) + 1)" -Sub "$($now.ToString('ddd MMM d', $script:Inv)) $($script:G.dash) $($now.AddDays(6).ToString('ddd MMM d', $script:Inv))"
     $titleW = [Math]::Max(14, [Math]::Min(30, $w - 52))
     $byCourse = @{}; $all = 0.0
-    foreach ($dd in @(Get-JkPlanWeekDays $p $now)) {
+    $days = @(Get-JkPlanWeekDays $p $now)
+    # nothing on any day: one line, not seven that each say so
+    if (-not @($days | Where-Object { $_.Blocks.Count -or $_.Due.Count }).Count) {
+        Say (Paint 'green' "  Nothing to study for and nothing due in the next seven days.")
+        foreach ($n in @(Get-JkPlanNotes $p $cmap $data)) { Write-JkTip '  ' 2 $n 'gray' -Indent 4 }
+        return
+    }
+    foreach ($dd in $days) {
         $name = $dd.Day.ToString('ddd MMM d', $script:Inv)
         $tag = $(if ($dd.Index -eq 0) { '  today' } elseif ($dd.Index -eq 1) { '  tomorrow' } else { '' })
         $total = $(if ($dd.Minutes -gt 0) { Format-JkMinutes $dd.Minutes } else { '' })
